@@ -1,7 +1,9 @@
+using System.Text.RegularExpressions;
+
 namespace OrionTV.Desktop.Core;
 
 // 弹幕排布与时间对齐(纯逻辑,不依赖界面)。
-// 与手机版 services/danmaku/engine.ts 逐条对应,改规则时两边一起改。
+// 基于手机版 services/danmaku/engine.ts;桌面额外处理同屏去重、单行文字和跨类型轨道避让。
 //
 // 所有位置都是"视频时间"的函数:时钟停(暂停/缓冲)弹幕就停;时间跳变(拖动进度)时
 // 按新时间重建画面上的弹幕,包括已经飞到一半的。
@@ -45,6 +47,9 @@ public sealed class DanmakuClock
     public bool IsPlaying => _playing;
 
     public double PlaybackRate => _rate;
+
+    /// <summary>主动跳转/重置的次数,让会话区别于播放器的小幅进度抖动。</summary>
+    internal int SeekVersion { get; private set; }
 
     /// <summary>此刻的视频时间(秒)。</summary>
     public double Now(long wallMs)
@@ -156,6 +161,7 @@ public sealed class DanmakuClock
         _lastReportWallMs = wallMs;
         _seekTargetSeconds = position;
         _seekGuardUntilMs = wallMs + SeekGuardMs;
+        SeekVersion++;
     }
 
     public void Reset()
@@ -169,6 +175,7 @@ public sealed class DanmakuClock
         _lastReportWallMs = 0;
         _seekTargetSeconds = 0;
         _seekGuardUntilMs = long.MinValue;
+        SeekVersion++;
     }
 
     private void Rebase(double seconds, long wallMs)
@@ -295,13 +302,12 @@ public sealed class DanmakuTimeline : IDisposable
         }
 
         var result = new List<DanmakuComment>();
-        var first = IndexOf(Math.Max(0, fromExclusive));
-        var last = IndexOf(Math.Max(0, toInclusive));
         lock (_sync)
         {
-            for (var index = first; index <= last; index++)
+            // 来源的分片边界可能重叠,按实际时间查询所有已加载分片。
+            foreach (var (_, state) in _segments.OrderBy(pair => pair.Key))
             {
-                if (!_segments.TryGetValue(index, out var state) || state.Comments is not { } comments)
+                if (state.Comments is not { } comments)
                 {
                     continue;
                 }
@@ -318,7 +324,8 @@ public sealed class DanmakuTimeline : IDisposable
             }
         }
 
-        return result;
+        // 同一条记录可能来自相邻分片;排布要求全局时间升序,同时间保持来源顺序。
+        return result.Distinct().OrderBy(comment => comment.Time).ToList();
     }
 
     /// <summary>取走上次调用之后加载完成的分片下标(没有时返回空)。</summary>
@@ -543,6 +550,7 @@ public sealed class DanmakuEngine
     private const double JumpBackwardSeconds = 1;
 
     private const int MaxTextLength = 80;
+    private static readonly Regex TextWhitespace = new(@"\s+", RegexOptions.CultureInvariant);
 
     private readonly Func<double, double, IReadOnlyList<DanmakuComment>> _source;
     private DanmakuLayoutOptions _options;
@@ -606,7 +614,9 @@ public sealed class DanmakuEngine
         _active = [];
         ResetLanes();
         var window = Math.Max(_options.ScrollSeconds, _options.FixedSeconds);
-        foreach (var comment in _source(time - window, time + lookahead))
+        // 先重放一段历史,让可见区间开头之前的弹幕也参与去重与占道。
+        // 否则刚离屏的原文会被漏掉,它原先被抑制的副本会在重建时重新出现。
+        foreach (var comment in _source(time - 2 * window, time + lookahead))
         {
             Place(comment);
         }
@@ -673,7 +683,7 @@ public sealed class DanmakuEngine
         }
 
         var window = Math.Max(_options.ScrollSeconds, _options.FixedSeconds);
-        if (from < _placedUntil && to > lastTime - window)
+        if (from <= _placedUntil && to > lastTime - window)
         {
             Invalidate();
         }
@@ -732,7 +742,18 @@ public sealed class DanmakuEngine
             }
         }
 
-        var text = comment.Text.Length > MaxTextLength ? comment.Text[..MaxTextLength] : comment.Text;
+        // WPF 的 FormattedText 会将换行画成多行;先统一为单行,再按实际显示文字去重和测宽。
+        var text = TextWhitespace.Replace(comment.Text, " ").Trim();
+        if (text.Length > MaxTextLength)
+        {
+            text = text[..MaxTextLength];
+        }
+
+        if (text.Length == 0 || _active.Any(item => item.End > comment.Time && item.Comment.Text == text))
+        {
+            return false;
+        }
+
         var width = (_options.Measure ?? EstimateTextWidth)(text, fontSize);
         var lineHeight = LineHeight;
         var start = comment.Time;
@@ -744,6 +765,12 @@ public sealed class DanmakuEngine
             var gap = fontSize * LaneGapRatio;
             for (var lane = 0; lane < _scrollLanes.Length; lane++)
             {
+                var y = lane * lineHeight;
+                if (!CanUseLane(comment.Mode, y, start))
+                {
+                    continue;
+                }
+
                 var last = _scrollLanes[lane];
                 if (last is not null)
                 {
@@ -757,7 +784,7 @@ public sealed class DanmakuEngine
                     }
                 }
 
-                var item = new DanmakuItem(_nextId++, shown, lane, lane * lineHeight, width, start, start + scrollSeconds);
+                var item = new DanmakuItem(_nextId++, shown, lane, y, width, start, start + scrollSeconds);
                 _scrollLanes[lane] = item;
                 _active.Add(item);
                 return true;
@@ -774,15 +801,31 @@ public sealed class DanmakuEngine
                 continue;
             }
 
-            lanes[lane] = start + fixedSeconds;
             var y = comment.Mode == DanmakuMode.Top
                 ? lane * lineHeight
                 : Math.Max(0, DanmakuJs.Round(_options.Height * (1 - BottomMarginRatio)) - (lane + 1) * lineHeight);
+            if (!CanUseLane(comment.Mode, y, start))
+            {
+                continue;
+            }
+
+            lanes[lane] = start + fixedSeconds;
             _active.Add(new DanmakuItem(_nextId++, shown, lane, y, width, start, start + fixedSeconds));
             return true;
         }
 
         return false;
+    }
+
+    private bool CanUseLane(DanmakuMode mode, double y, double start)
+    {
+        var lineHeight = LineHeight;
+        // 各类型的行号互相独立,实际纵向区域却可能相交(小窗口时底部行也会碰到顶部)。
+        // 滚动弹幕之间仍按追尾规则复用轨道;涉及固定弹幕时占满整行直到离屏。
+        return y + lineHeight <= _options.Height && !_active.Any(item =>
+            item.End > start
+            && y < item.Y + lineHeight && item.Y < y + lineHeight
+            && (mode != DanmakuMode.Scroll || item.Mode != DanmakuMode.Scroll));
     }
 }
 
@@ -801,6 +844,7 @@ public sealed class DanmakuSession : IDisposable
     private readonly DanmakuTimeline _timeline;
     private readonly DanmakuEngine _engine;
     private readonly List<DanmakuSprite> _sprites = [];
+    private int _seekVersion;
 
     public DanmakuSession(DanmakuTrack track, DanmakuLayoutOptions options, DanmakuClock clock, Func<long>? wallNow = null)
     {
@@ -823,6 +867,12 @@ public sealed class DanmakuSession : IDisposable
     /// </summary>
     public IReadOnlyList<DanmakuSprite> Frame(long wallMs)
     {
+        if (_seekVersion != _clock.SeekVersion)
+        {
+            _seekVersion = _clock.SeekVersion;
+            _engine.Invalidate();
+        }
+
         var time = _clock.Now(wallMs);
         _timeline.Ensure(time);
         foreach (var index in _timeline.DrainLoaded())

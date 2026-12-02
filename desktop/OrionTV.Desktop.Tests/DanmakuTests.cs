@@ -1193,6 +1193,33 @@ public class DanmakuTests
     }
 
     [Fact]
+    public void Timeline_Between_MergesOverlappingSegmentsInTimeOrderWithoutDuplicates()
+    {
+        var boundary = Scroll(30, "边界弹幕");
+        using var timeline = new DanmakuTimeline(TrackOf(30, index => index == 0
+            ? [Scroll(29, "前一条"), boundary, Scroll(31, "后一条"), boundary]
+            : [Scroll(30.5, "中间一条"), boundary, Scroll(31, "后一条")]));
+        timeline.Ensure(25);
+
+        var comments = timeline.Between(28, 32);
+        Assert.Equal([29.0, 30, 30.5, 31], comments.Select(c => c.Time).ToArray());
+        Assert.Equal(["前一条", "边界弹幕", "中间一条", "后一条"], comments.Select(c => c.Text).ToArray());
+        Assert.Equal([30.5, 31], timeline.Between(30, 31).Select(c => c.Time).ToArray());
+    }
+
+    [Fact]
+    public void Timeline_Between_UsesActualTimesForCommentsAcrossSegmentBoundaries()
+    {
+        using var timeline = new DanmakuTimeline(TrackOf(30, index => index == 0
+            ? [Scroll(30.5, "上一片带回的弹幕")]
+            : [Scroll(29.5, "下一片带回的弹幕")]));
+        timeline.Ensure(25);
+
+        Assert.Equal("上一片带回的弹幕", Assert.Single(timeline.Between(30, 31)).Text);
+        Assert.Equal("下一片带回的弹幕", Assert.Single(timeline.Between(29, 29.9)).Text);
+    }
+
+    [Fact]
     public void Timeline_FailedSegmentRetriesLaterAndGivesUpAfterThreeAttempts()
     {
         long now = 0;
@@ -1326,6 +1353,106 @@ public class DanmakuTests
     }
 
     [Fact]
+    public void Engine_ShowsRepeatedTextOnceWhileVisible_EvenWithDifferentTimesAndStyles()
+    {
+        var repeated = Scroll(10, "念头通达");
+        var comments = TencentDanmakuProvider.SpreadWithinSecond(
+        [
+            repeated, repeated,
+            repeated with { Color = 0xff0000, Mode = DanmakuMode.Top },
+            Scroll(10, "正片开始了"),
+            repeated with { Time = 18 },
+        ]);
+        var engine = EngineOf(comments);
+        engine.Advance(10);
+        var firstId = Assert.Single(engine.Items).Id;
+        engine.Advance(11);
+        Assert.Equal(["念头通达", "正片开始了"], engine.Items.Select(i => i.Comment.Text).ToArray());
+        Assert.Equal(firstId, engine.Items[0].Id);
+        Assert.False(engine.Advance(11));
+
+        // 前一次已经离屏，同样文字在后面的剧情仍可正常出现；回看也能重新显示。
+        engine.Advance(18);
+        Assert.Equal(18, Assert.Single(engine.Items.Where(i => i.Comment.Text == "念头通达")).Start);
+        engine.Seek(11);
+        Assert.Equal(2, engine.Items.Count);
+        Assert.Single(engine.Items.Where(i => i.Comment.Text == "念头通达"));
+    }
+
+    [Fact]
+    public void Engine_NormalizesTextToOneLineBeforeMeasuringAndDeduplicating()
+    {
+        var engine = EngineOf(
+        [
+            Scroll(1, "  正片\r\n\t开始了\u2028马上\u2029开始  "),
+            Scroll(1.1, "正片 开始了 马上 开始"),
+            Scroll(1.2, "\r\n\t "),
+        ]);
+        engine.Advance(2);
+        var item = Assert.Single(engine.Items);
+        Assert.Equal("正片 开始了 马上 开始", item.Comment.Text);
+        Assert.Equal(item.Comment.Text.Length * 20, item.Width);
+    }
+
+    [Theory]
+    [InlineData(DanmakuMode.Scroll, DanmakuMode.Top)]
+    [InlineData(DanmakuMode.Top, DanmakuMode.Scroll)]
+    public void Engine_ScrollAndFixedCommentsReserveTheSamePhysicalLanes(DanmakuMode firstMode, DanmakuMode secondMode)
+    {
+        var engine = EngineOf(
+        [
+            new DanmakuComment(5, "先出现", 0xffffff, firstMode),
+            new DanmakuComment(6, "后出现", 0xffffff, secondMode),
+        ]);
+        engine.Advance(5);
+        engine.Advance(6);
+        Assert.Equal(2, engine.Items.Count);
+        Assert.True(Math.Abs(engine.Items[0].Y - engine.Items[1].Y) >= engine.LineHeight);
+    }
+
+    [Theory]
+    [InlineData(1000, 600, 20, 8)]
+    [InlineData(640, 360, 32, 5.5)]
+    [InlineData(320, 90, 32, 12)]
+    public void Engine_DenseMixedCommentsNeverOverlap(double width, double height, double fontSize, double seconds)
+    {
+        var comments = Enumerable.Range(0, 300).Select(i => new DanmakuComment(
+            i * 0.1, $"{i}:" + new string('字', 1 + i % 30), 0xffffff, (DanmakuMode)(i % 3))).ToList();
+        var engine = EngineOf(comments, Layout() with
+        {
+            Width = width, Height = height, FontSize = fontSize, ScrollSeconds = seconds,
+        });
+        var seen = new HashSet<int>();
+        for (var frame = 0; frame < 900; frame++)
+        {
+            var time = frame / 30d;
+            engine.Advance(time);
+            var items = engine.Items.Where(i => engine.IsVisibleAt(i, time)).ToArray();
+            foreach (var item in items)
+            {
+                seen.Add(item.Id);
+                Assert.InRange(item.Y, 0, height - engine.LineHeight);
+            }
+
+            for (var i = 0; i < items.Length; i++)
+            for (var j = i + 1; j < items.Length; j++)
+            {
+                var a = items[i];
+                var b = items[j];
+                var ax = engine.XAt(a, time);
+                var bx = engine.XAt(b, time);
+                Assert.True(a.Y + engine.LineHeight <= b.Y || b.Y + engine.LineHeight <= a.Y
+                    || ax + a.Width <= bx + 1e-6 || bx + b.Width <= ax + 1e-6,
+                    $"Overlap at {time}: {a.Comment.Text} / {b.Comment.Text}");
+            }
+        }
+
+        Assert.NotEmpty(seen);
+        engine.Advance(50);
+        Assert.Empty(engine.Items);
+    }
+
+    [Fact]
     public void Engine_SeekRebuildsTheScreenForTheNewTime_IncludingMidFlightComments()
     {
         var comments = Enumerable.Range(1, 200).Select(second => Scroll(second, $"第{second}秒")).ToList();
@@ -1373,7 +1500,7 @@ public class DanmakuTests
         Assert.Empty(engine.Items);
 
         // 这段弹幕在播过去之后才加载完
-        comments.AddRange([Scroll(25), Scroll(29), Scroll(45)]);
+        comments.AddRange([Scroll(25, "第一条"), Scroll(29, "第二条"), Scroll(45, "以后的")]);
         engine.NotifyLoaded(0, 60);
         Assert.True(engine.Advance(30.016));
         Assert.Equal([25.0, 29.0], engine.Items.Select(item => item.Start).ToArray());
@@ -1388,7 +1515,7 @@ public class DanmakuTests
     [Fact]
     public void Engine_DropsCommentsWhenScreenIsFull()
     {
-        var burst = Enumerable.Range(0, 200).Select(i => Scroll(10 + i * 0.001, "刷屏")).ToList();
+        var burst = Enumerable.Range(0, 200).Select(i => Scroll(10 + i * 0.001, $"刷屏{i}")).ToList();
         var engine = EngineOf(burst);
         engine.Advance(11);
         // 600 高的画面上半部分只有 10 行，同一瞬间每行一条
@@ -1396,7 +1523,7 @@ public class DanmakuTests
         Assert.Equal(Enumerable.Range(0, 10).ToArray(), engine.Items.Select(item => item.Lane).ToArray());
 
         var capped = EngineOf(
-            Enumerable.Range(0, 100).Select(i => Scroll(10 + i * 0.5, "一条")).ToList(),
+            Enumerable.Range(0, 100).Select(i => Scroll(10 + i * 0.5, $"弹幕{i}")).ToList(),
             Layout(maxItems: 5));
         for (var time = 10.0; time <= 20; time += 0.25)
         {
@@ -1419,7 +1546,7 @@ public class DanmakuTests
     [Fact]
     public void Engine_ResizeOrStyleChangeRebuildsOnNextAdvance()
     {
-        var engine = EngineOf(Enumerable.Range(1, 60).Select(second => Scroll(second)).ToList());
+        var engine = EngineOf(Enumerable.Range(1, 60).Select(second => Scroll(second, second.ToString("D2"))).ToList());
         engine.Advance(30);
         Assert.Equal(27, engine.LineHeight);
 
@@ -1561,6 +1688,47 @@ public class DanmakuTests
         brokenClock.Sync(10, 0);
         Assert.Empty(brokenSession.Frame(0));
         Assert.Empty(brokenSession.Frame(1000));
+    }
+
+    [Fact]
+    public void Session_LateSegmentAtPausedBoundaryAppearsOnce_AndSeekDoesNotAppend()
+    {
+        var pending = new TaskCompletionSource<IReadOnlyList<DanmakuComment>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var track = new DanmakuTrack("test", "test", 30, (_, _) => pending.Task);
+        var clock = new DanmakuClock();
+        using var session = new DanmakuSession(track, Layout(), clock);
+        Assert.Empty(session.Frame(0));
+        pending.SetResult([Scroll(0, "正片开始了"), Scroll(0, "正片开始了"), Scroll(20, "以后的")]);
+        WaitUntil(() => session.Frame(0).Count > 0);
+        var first = Assert.Single(session.Frame(0));
+        Assert.Equal(0, first.Item.Start);
+        Assert.Equal(first, Assert.Single(session.Frame(1000)));
+
+        clock.Seek(2, 1000);
+        var sought = Assert.Single(session.Frame(1000));
+        Assert.Equal(ExpectedX(0, sought.Item.Width, 2), sought.X, 6);
+        clock.Seek(10, 2000);
+        Assert.Empty(session.Frame(2000));
+        clock.Seek(2, 3000);
+        Assert.Single(session.Frame(3000));
+        session.SetOptions(Layout() with { FontSize = 30 });
+        Assert.Single(session.Frame(3000));
+    }
+
+    [Fact]
+    public void Session_SmallExplicitSeekRestoresRecentlyExpiredComments()
+    {
+        var clock = new DanmakuClock();
+        using var session = new DanmakuSession(TrackOf(0, _ => [Scroll(0, "回看")]), Layout(), clock);
+        Assert.Single(session.Frame(0));
+        clock.Seek(8.1, 1000);
+        Assert.Empty(session.Frame(1000));
+
+        // 主动回拖 0.2 秒也必须重建,不能当成播放器的进度抖动忽略。
+        clock.Seek(7.9, 2000);
+        var sprite = Assert.Single(session.Frame(2000));
+        Assert.Equal(ExpectedX(0, sprite.Item.Width, 7.9), sprite.X, 6);
+        Assert.Equal(sprite, Assert.Single(session.Frame(3000)));
     }
 
     [Fact]
